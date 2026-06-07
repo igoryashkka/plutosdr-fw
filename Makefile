@@ -28,19 +28,35 @@ $(error "      3] export VIVADO_VERSION=v20xx.x")
 endif
 
 TARGET ?= pluto
-SUPPORTED_TARGETS:=pluto sidekiqz2
+SUPPORTED_TARGETS:=pluto sidekiqz2 nano_sdr_pluto
 
 # Include target specific constants
 include scripts/$(TARGET).mk
 
+FIRMWARE_BASENAME ?= $(TARGET)
+
+ifeq ($(TARGET),nano_sdr_pluto)
+UBOOT_BUILD_DIR ?= /tmp/plutosdr-fw-uboot-$(TARGET)
+UBOOT_MAKE_O := O=$(UBOOT_BUILD_DIR)
+UBOOT_ARTIFACT_DIR := $(UBOOT_BUILD_DIR)
+else
+UBOOT_ARTIFACT_DIR := u-boot-xlnx
+endif
+
 ifeq (, $(shell which dfu-suffix))
 $(warning "No dfu-utils in PATH consider doing: sudo apt-get install dfu-util")
-TARGETS = build/$(TARGET).frm
+TARGETS = build/$(FIRMWARE_BASENAME).frm
+ifeq ($(TARGET),nano_sdr_pluto)
+TARGETS += build/boot.frm
+endif
 ifeq (1, ${HAVE_VIVADO})
 TARGETS += build/boot.frm jtag-bootstrap
 endif
 else
-TARGETS = build/$(TARGET).dfu build/uboot-env.dfu build/$(TARGET).frm
+TARGETS = build/$(FIRMWARE_BASENAME).dfu build/uboot-env.dfu build/$(FIRMWARE_BASENAME).frm
+ifeq ($(TARGET),nano_sdr_pluto)
+TARGETS += build/boot.dfu build/boot.frm
+endif
 ifeq (1, ${HAVE_VIVADO})
 TARGETS += build/boot.dfu build/boot.frm jtag-bootstrap
 endif
@@ -48,7 +64,7 @@ endif
 
 ifeq ($(findstring $(TARGET),$(SUPPORTED_TARGETS)),)
 all:
-	@echo "Invalid `TARGET variable ; valid values are: pluto, sidekiqz2" &&
+	@echo "Invalid `TARGET variable ; valid values are: $(SUPPORTED_TARGETS)" &&
 	exit 1
 else
 all: clean-build $(TARGETS) zip-all legal-info
@@ -71,20 +87,22 @@ build:
 
 ### u-boot ###
 
-u-boot-xlnx/u-boot u-boot-xlnx/tools/mkimage: TOOLCHAIN
-	$(TOOLS_PATH) make -C u-boot-xlnx ARCH=arm CROSS_COMPILE=$(CROSS_COMPILE) zynq_$(TARGET)_defconfig
-	$(TOOLS_PATH) make -C u-boot-xlnx ARCH=arm CROSS_COMPILE=$(CROSS_COMPILE) UBOOTVERSION="$(UBOOT_VERSION)"
+$(UBOOT_ARTIFACT_DIR)/u-boot $(UBOOT_ARTIFACT_DIR)/tools/mkimage: TOOLCHAIN
+	$(TOOLS_PATH) make -C u-boot-xlnx $(UBOOT_MAKE_O) ARCH=arm CROSS_COMPILE=$(CROSS_COMPILE) zynq_$(TARGET)_defconfig
+	$(TOOLS_PATH) make -C u-boot-xlnx $(UBOOT_MAKE_O) ARCH=arm CROSS_COMPILE=$(CROSS_COMPILE) UBOOTVERSION="$(UBOOT_VERSION)"
 
-.PHONY: u-boot-xlnx/u-boot
+.PHONY: $(UBOOT_ARTIFACT_DIR)/u-boot
 
-build/u-boot.elf: u-boot-xlnx/u-boot | build
+$(UBOOT_ARTIFACT_DIR)/u-boot.img $(UBOOT_ARTIFACT_DIR)/spl/boot.bin: $(UBOOT_ARTIFACT_DIR)/u-boot
+
+build/u-boot.elf: $(UBOOT_ARTIFACT_DIR)/u-boot | build
 	cp $< $@
 
-build/uboot-env.txt: u-boot-xlnx/u-boot TOOLCHAIN | build
-	$(TOOLS_PATH) CROSS_COMPILE=$(CROSS_COMPILE) scripts/get_default_envs.sh > $@
+build/uboot-env.txt: $(UBOOT_ARTIFACT_DIR)/u-boot | build
+	$(TOOLS_PATH) CROSS_COMPILE=$(CROSS_COMPILE) UBOOT_BUILD_DIR=$(UBOOT_ARTIFACT_DIR) scripts/get_default_envs.sh > $@
 
 build/uboot-env.bin: build/uboot-env.txt
-	u-boot-xlnx/tools/mkenvimage -s 0x20000 -o $@ $<
+	$(UBOOT_ARTIFACT_DIR)/tools/mkenvimage -s 0x20000 -o $@ $<
 
 ### Linux ###
 
@@ -118,6 +136,8 @@ ifneq (1, ${SKIP_LEGAL})
 	make -C buildroot legal-info
 	scripts/legal_info_html.sh "$(COMPLETE_NAME)" "$(CURDIR)/buildroot/board/$(TARGET)/VERSIONS"
 	cp build/LICENSE.html buildroot/board/$(TARGET)/msd/LICENSE.html
+else
+	printf '%s\n' '<html><body><pre>Legal information was skipped for this local build.</pre></body></html>' > buildroot/board/$(TARGET)/msd/LICENSE.html
 endif
 
 	make -C buildroot BUSYBOX_CONFIG_FILE=$(CURDIR)/buildroot/board/$(TARGET)/busybox-1.25.0.config all
@@ -127,8 +147,8 @@ endif
 build/rootfs.cpio.gz: buildroot/output/images/rootfs.cpio.gz | build
 	cp $< $@
 
-build/$(TARGET).itb: u-boot-xlnx/tools/mkimage build/zImage build/rootfs.cpio.gz $(TARGET_DTS_FILES) build/system_top.bit
-	u-boot-xlnx/tools/mkimage -f scripts/$(TARGET).its $@
+build/$(TARGET).itb: $(UBOOT_ARTIFACT_DIR)/tools/mkimage build/zImage build/rootfs.cpio.gz $(TARGET_DTS_FILES) build/system_top.bit
+	$(UBOOT_ARTIFACT_DIR)/tools/mkimage -f scripts/$(TARGET).its $@
 
 build/system_top.xsa:  | build
 ifeq (1, ${HAVE_VIVADO})
@@ -147,16 +167,23 @@ build/sdk/fsbl/Release/fsbl.elf build/system_top.bit : build/system_top.xsa
 ifeq (1, ${HAVE_VIVADO})
 	bash -c "source $(VIVADO_SETTINGS) && xsct scripts/create_fsbl_project.tcl"
 else
-	unzip -o build/system_top.xsa system_top.bit -d build
+	unzip -p build/system_top.xsa '*.bit' > build/system_top.bit
 endif
 
+ifeq ($(TARGET),nano_sdr_pluto)
+build/boot.bin: $(UBOOT_ARTIFACT_DIR)/spl/boot.bin $(UBOOT_ARTIFACT_DIR)/u-boot.img | build
+	cp $(UBOOT_ARTIFACT_DIR)/spl/boot.bin $@
+	truncate -s 262144 $@
+	dd if=$(UBOOT_ARTIFACT_DIR)/u-boot.img of=$@ bs=1024 seek=256 conv=notrunc
+else
 build/boot.bin: build/sdk/fsbl/Release/fsbl.elf build/u-boot.elf
 	@echo img:{[bootloader] $^ } > build/boot.bif
 	bash -c "source $(VIVADO_SETTINGS) && bootgen -image build/boot.bif -w -o $@"
+endif
 
 ### MSD update firmware file ###
 
-build/$(TARGET).frm: build/$(TARGET).itb
+build/$(FIRMWARE_BASENAME).frm: build/$(TARGET).itb
 	md5sum $< | cut -d ' ' -f 1 > $@.md5
 	cat $< $@.md5 > $@
 
@@ -170,7 +197,7 @@ build/%.dfu: build/%.bin
 	dfu-suffix -a $<.tmp -v $(DEVICE_VID) -p $(DEVICE_PID)
 	mv $<.tmp $@
 
-build/$(TARGET).dfu: build/$(TARGET).itb
+build/$(FIRMWARE_BASENAME).dfu: build/$(TARGET).itb
 	cp $< $<.tmp
 	dfu-suffix -a $<.tmp -v $(DEVICE_VID) -p $(DEVICE_PID)
 	mv $<.tmp $@
@@ -190,8 +217,8 @@ clean:
 zip-all: $(TARGETS)
 	zip -j build/$(ZIP_ARCHIVE_PREFIX)-fw-$(VERSION).zip $^
 
-dfu-$(TARGET): build/$(TARGET).dfu
-	dfu-util -D build/$(TARGET).dfu -a firmware.dfu
+dfu-$(TARGET): build/$(FIRMWARE_BASENAME).dfu
+	dfu-util -D build/$(FIRMWARE_BASENAME).dfu -a firmware.dfu
 	dfu-util -e
 
 dfu-sf-uboot: build/boot.dfu build/uboot-env.dfu
@@ -200,17 +227,17 @@ dfu-sf-uboot: build/boot.dfu build/uboot-env.dfu
 		dfu-util -D build/uboot-env.dfu -a uboot-env.dfu
 	dfu-util -e
 
-dfu-all: build/$(TARGET).dfu build/boot.dfu build/uboot-env.dfu
+dfu-all: build/$(FIRMWARE_BASENAME).dfu build/boot.dfu build/uboot-env.dfu
 	echo "Erasing u-boot be careful - Press Return to continue... " && read key && \
-		dfu-util -D build/$(TARGET).dfu -a firmware.dfu && \
+		dfu-util -D build/$(FIRMWARE_BASENAME).dfu -a firmware.dfu && \
 		dfu-util -D build/boot.dfu -a boot.dfu  && \
 		dfu-util -D build/uboot-env.dfu -a uboot-env.dfu
 	dfu-util -e
 
-dfu-ram: build/$(TARGET).dfu
+dfu-ram: build/$(FIRMWARE_BASENAME).dfu
 	sshpass -p analog ssh root@$(TARGET) '/usr/sbin/device_reboot ram;'
 	sleep 7
-	dfu-util -D build/$(TARGET).dfu -a firmware.dfu
+	dfu-util -D build/$(FIRMWARE_BASENAME).dfu -a firmware.dfu
 	dfu-util -e
 
 jtag-bootstrap: build/u-boot.elf build/ps7_init.tcl build/system_top.bit scripts/run.tcl scripts/run-xsdb.tcl

@@ -1,0 +1,457 @@
+# Nano SDR Pluto firmware build result
+
+## Goal
+
+Build and boot a Linux firmware image for a custom Zynq/PlutoSDR-compatible board named `nano_sdr_pluto`.
+
+The constraints were:
+
+- use the existing PlutoSDR firmware repository and Buildroot flow;
+- use an already prepared Vivado hardware design/XSA;
+- do not regenerate HDL or rebuild the bitstream;
+- avoid Vivado/Vitis/XSCT/PetaLinux for the firmware build;
+- build inside Docker Ubuntu 22.04 on a macOS Apple Silicon host;
+- boot/update without JTAG where possible.
+
+## What Was Added
+
+New firmware target:
+
+```sh
+TARGET=nano_sdr_pluto
+```
+
+Main target files:
+
+- `scripts/nano_sdr_pluto.mk`
+- `scripts/nano_sdr_pluto.its`
+- `linux/arch/arm/boot/dts/zynq-nano-sdr-pluto.dts`
+- `linux/arch/arm/configs/zynq_nano_sdr_pluto_defconfig`
+- `u-boot-xlnx/configs/zynq_nano_sdr_pluto_defconfig`
+- `u-boot-xlnx/arch/arm/dts/zynq-nano-sdr-pluto.dts`
+- `u-boot-xlnx/include/configs/zynq_nano_sdr_pluto.h`
+- `u-boot-xlnx/board/xilinx/zynq/zynq-nano-sdr-pluto/ps7_init_gpl.c`
+- `u-boot-xlnx/board/xilinx/zynq/zynq-nano-sdr-pluto/ps7_init_gpl.h`
+- `buildroot/configs/zynq_nano_sdr_pluto_defconfig`
+- `buildroot/board/nano_sdr_pluto/`
+
+The XSA used by the target is:
+
+```text
+hdl/projects/nano_sdr_pluto/system_top_test.xsa
+```
+
+The PS7 init files were taken from the prepared Vivado hardware design:
+
+```text
+hdl/projects/nano_sdr_pluto/nano_sdr_pluto.gen/sources_1/bd/system/ip/system_sys_ps7_0/ps7_init_gpl.c
+hdl/projects/nano_sdr_pluto/nano_sdr_pluto.gen/sources_1/bd/system/ip/system_sys_ps7_0/ps7_init_gpl.h
+```
+
+## Boot Architecture
+
+The final working path uses U-Boot SPL instead of the Xilinx FSBL.
+
+Bootloader layout:
+
+```text
+0x00000  U-Boot SPL boot.bin
+0x40000  u-boot.img
+```
+
+For `nano_sdr_pluto`, U-Boot sets:
+
+```text
+CONFIG_SYS_SPI_U_BOOT_OFFS=0x40000
+```
+
+This keeps the full U-Boot payload inside the `qspi-fsbl-uboot` area and avoids overwriting the U-Boot environment at `0x100000`.
+
+The Linux firmware image is a FIT image packaged as `build/pluto.frm` for Pluto-style update compatibility.
+
+## Docker Build Notes
+
+The build was done in Docker Ubuntu 22.04 on macOS Apple Silicon using an amd64 container.
+
+A root-level Dockerfile was added:
+
+```text
+Dockerfile
+```
+
+It installs the host tools needed for this flow:
+
+```text
+Buildroot/Linux/U-Boot build tools
+device-tree-compiler
+dfu-util and dfu-suffix
+mtools and dosfstools
+GMP/MPFR/MPC development headers for Linux GCC plugins
+zip/unzip/rsync/cpio/xz and other Buildroot utilities
+```
+
+Build the Docker image on macOS Apple Silicon:
+
+```sh
+cd /Users/igor404ik/Documents/pluto_sdr/plutosdr-fw
+
+docker build --platform linux/amd64 -t nano-sdr-pluto-fw:22.04 .
+```
+
+Run it with the repository mounted at `/workspace`:
+
+```sh
+docker run --rm -it --platform linux/amd64 \
+  -v "$PWD:/workspace" \
+  -w /workspace \
+  nano-sdr-pluto-fw:22.04 \
+  bash
+```
+
+If starting from `/Users/igor404ik/Documents/pluto_sdr` instead, mount `plutosdr-fw` explicitly:
+
+```sh
+docker run --rm -it --platform linux/amd64 \
+  -v "$PWD/plutosdr-fw:/workspace" \
+  -w /workspace \
+  nano-sdr-pluto-fw:22.04 \
+  bash
+```
+
+Because Docker Desktop bind mounts caused filesystem problems with Buildroot and old U-Boot, build output was moved to container-local `/tmp` paths:
+
+```text
+Buildroot output: /tmp/plutosdr-buildroot-output
+Buildroot dl:     /tmp/plutosdr-buildroot-dl
+U-Boot O= build:  /tmp/plutosdr-fw-uboot-nano_sdr_pluto
+```
+
+Inside the container, with the repo mounted at `/workspace`:
+
+```sh
+cd /workspace
+
+mkdir -p /tmp/plutosdr-buildroot-output /tmp/plutosdr-buildroot-dl
+
+if [ ! -L buildroot/output ]; then
+  mv buildroot/output "buildroot/output.bindmount-broken.$(date +%s)" 2>/dev/null || true
+  ln -s /tmp/plutosdr-buildroot-output buildroot/output
+fi
+
+if [ ! -L buildroot/dl ]; then
+  mv buildroot/dl "buildroot/dl.bindmount-broken.$(date +%s)" 2>/dev/null || true
+  ln -s /tmp/plutosdr-buildroot-dl buildroot/dl
+fi
+```
+
+Host packages needed in the container included:
+
+```sh
+apt-get update
+apt-get install -y \
+  build-essential git wget curl file bc cpio unzip zip rsync xz-utils \
+  libncurses5-dev libssl-dev libgmp-dev libmpfr-dev libmpc-dev \
+  device-tree-compiler mtools dosfstools python3
+```
+
+The Dockerfile installs these packages so this manual `apt-get install` step is only needed when using a plain `ubuntu:22.04` container instead of `nano-sdr-pluto-fw:22.04`.
+
+## Build Commands
+
+Main build command:
+
+```sh
+cd /workspace
+
+PATH="$PWD/buildroot/output/host/bin:$PWD/buildroot/output/host/sbin:$PATH" \
+make TARGET=nano_sdr_pluto SKIP_LEGAL=1 build/boot.frm build/pluto.frm
+```
+
+If only the FIT and `pluto.frm` need to be rebuilt after editing `scripts/nano_sdr_pluto.its`:
+
+```sh
+cd /workspace
+
+/tmp/plutosdr-fw-uboot-nano_sdr_pluto/tools/mkimage \
+  -f scripts/nano_sdr_pluto.its build/nano_sdr_pluto.itb
+
+md5sum build/nano_sdr_pluto.itb | cut -d ' ' -f 1 > build/pluto.frm.md5
+cat build/nano_sdr_pluto.itb build/pluto.frm.md5 > build/pluto.frm
+```
+
+Main artifacts:
+
+```text
+build/boot.frm
+build/pluto.frm
+build/nano_sdr_pluto.itb
+build/system_top.bit
+build/zImage
+build/rootfs.cpio.gz
+build/zynq-nano-sdr-pluto.dtb
+```
+
+`build/boot.frm` contains:
+
+```text
+U-Boot SPL + u-boot.img + U-Boot env + target_mtd_info.key + md5
+```
+
+`build/pluto.frm` contains:
+
+```text
+FIT image + appended md5
+```
+
+The FIT contains:
+
+```text
+FPGA bitstream extracted from XSA
+Linux zImage
+Nano SDR Pluto DTB
+Buildroot rootfs.cpio.gz
+```
+
+## Problems and Fixes
+
+### 1. No XSCT/Vitis/bootgen path
+
+The original Pluto flow builds an FSBL using XSCT and packages `boot.bin` with bootgen.
+
+Fix:
+
+- use U-Boot SPL instead of Xilinx FSBL;
+- copy `ps7_init_gpl.c/h` from the ready Vivado hardware design into U-Boot board files;
+- package SPL and `u-boot.img` manually into `build/boot.bin`.
+
+### 2. Ubuntu GCC could not build old U-Boot
+
+The Ubuntu cross compiler failed on old U-Boot ARM options.
+
+Fix:
+
+- use the repository's Buildroot external Linaro GCC 7.3 toolchain.
+
+### 3. Docker Desktop bind-mount failures
+
+Observed errors included:
+
+```text
+Resource deadlock avoided
+Permission denied
+```
+
+Fix:
+
+- Buildroot output moved to `/tmp/plutosdr-buildroot-output`;
+- Buildroot download cache moved to `/tmp/plutosdr-buildroot-dl`;
+- U-Boot for `nano_sdr_pluto` built out of tree in `/tmp/plutosdr-fw-uboot-nano_sdr_pluto`.
+
+### 4. Missing `LICENSE.html` with `SKIP_LEGAL=1`
+
+Buildroot MSD image generation required `LICENSE.html`, but `SKIP_LEGAL=1` skipped legal-info generation.
+
+Fix:
+
+- when `SKIP_LEGAL=1`, the Makefile creates a small placeholder `LICENSE.html` for local builds.
+
+### 5. FIT config mismatch
+
+The existing Pluto U-Boot environment may boot `fit_config=config@1` or another revision-based config.
+
+The first Nano FIT only had `config@0`, causing `bootm ${fit_load_address}#${fit_config}` to fail and the board to enter DFU.
+
+Fix:
+
+- `scripts/nano_sdr_pluto.its` now provides `config@0` through `config@10`, all pointing to the Nano DTB/kernel/rootfs/FPGA.
+
+### 6. Mass Storage update wrote the Nano FIT at the wrong offset
+
+After copying `build/pluto.frm` through Mass Storage update, `fit_size` was updated, but inspection showed two FITs in `mtd3`:
+
+```text
+offset 160       old Pluto FIT
+offset 16777376  Nano SDR Pluto FIT
+```
+
+U-Boot reads from the start of `qspi-linux`, so it continued booting the old Pluto FIT.
+
+Fix used during bring-up:
+
+- erase and write `/dev/mtd3` directly with `flashcp`, or write the Nano FIT through DFU `firmware.dfu`.
+
+On the board:
+
+```sh
+flash_erase /dev/mtd3 0 0
+flashcp -v /tmp/nano_sdr_pluto.itb /dev/mtd3
+fw_setenv fit_size $(printf '%X' $(wc -c < /tmp/nano_sdr_pluto.itb))
+fw_setenv fit_config config@0
+sync
+reboot -f
+```
+
+Or from the host while the board is in DFU mode:
+
+```sh
+cd /Users/igor404ik/Documents/pluto_sdr/plutosdr-fw
+
+cp build/nano_sdr_pluto.itb /tmp/nano-fixed.dfu
+dfu-suffix -a /tmp/nano-fixed.dfu -v 0x0456 -p 0xb673
+dfu-util -D /tmp/nano-fixed.dfu -a firmware.dfu
+```
+
+Do not flash `boot.dfu` or `boot.frm` unless the bootloader itself must be updated.
+
+## Recovery Commands
+
+If the board enters DFU mode after a bad firmware image, check DFU alternates:
+
+```sh
+dfu-util -l
+```
+
+Expected firmware alternate:
+
+```text
+name="firmware.dfu"
+```
+
+Restore Nano firmware:
+
+```sh
+cd /Users/igor404ik/Documents/pluto_sdr/plutosdr-fw
+
+cp build/nano_sdr_pluto.itb /tmp/nano-fixed.dfu
+dfu-suffix -a /tmp/nano-fixed.dfu -v 0x0456 -p 0xb673
+dfu-util -D /tmp/nano-fixed.dfu -a firmware.dfu
+```
+
+Restore an old known-good `pluto.frm` as DFU:
+
+```sh
+cd /Users/igor404ik/Documents/pluto_sdr/plutosdr-fw
+
+python3 - <<'PY'
+from pathlib import Path
+src = Path('pluto.frm')
+dst = Path('/tmp/recovery-pluto.dfu')
+data = src.read_bytes()
+dst.write_bytes(data[:-33])
+print(dst, dst.stat().st_size)
+PY
+
+dfu-suffix -a /tmp/recovery-pluto.dfu -v 0x0456 -p 0xb673
+dfu-util -D /tmp/recovery-pluto.dfu -a firmware.dfu
+```
+
+## Validation Commands
+
+After booting the fixed Nano firmware:
+
+```sh
+cat /proc/device-tree/model; echo
+cat /sys/class/fpga_manager/fpga0/state 2>/dev/null || true
+fw_printenv fit_size fit_config 2>/dev/null
+```
+
+Expected result:
+
+```text
+Nano SDR Pluto (Zynq/AD936x)
+operating
+fit_size=BA1027
+fit_config=config@0
+```
+
+Check IIO devices:
+
+```sh
+ls /sys/bus/iio/devices/
+for d in /sys/bus/iio/devices/iio:device*; do echo -n "$d: "; cat "$d/name"; done
+dmesg | grep -Ei 'ad936|9361|9363|cf-|spi0|fpga|failed|error'
+iio_info
+```
+
+Working result observed:
+
+```text
+iio:device0: ad9361-phy
+iio:device1: xadc
+iio:device2: cf-ad9361-dds-core-lpc
+iio:device3: cf-ad9361-lpc
+ad9361 spi0.0: AD936x Rev 0 successfully initialized
+cf_axi_dds ... probed DDS AD9364
+cf_axi_adc ... probed ADC AD9364 as MASTER
+```
+
+The board also worked from GNU Radio through the network/IP IIO backend.
+
+## Final Conclusions
+
+- A complete bootable Linux image for `nano_sdr_pluto` was built without XSCT/Vitis/PetaLinux.
+- U-Boot SPL is a practical replacement for FSBL for this non-secure boot path.
+- The XSA-provided bitstream works when loaded by the final FIT boot path.
+- Pluto Mass Storage update compatibility is partly preserved, but first bring-up/recovery is safer through DFU `firmware.dfu` or direct `flashcp` to `/dev/mtd3`.
+- Existing Pluto U-Boot environments expect multiple `config@N` FIT entries; custom FITs should preserve `config@0..config@10` compatibility.
+- On macOS Docker Desktop, Buildroot output/download directories and U-Boot object output should stay off bind-mounted source paths.
+
+## Committed Work Layout
+
+The final work is intended to be committed across the top-level repository and these submodules:
+
+```text
+top-level plutosdr-fw:
+  Makefile
+  Dockerfile
+  Result.readme
+  scripts/get_default_envs.sh
+  scripts/nano_sdr_pluto.mk
+  scripts/nano_sdr_pluto.its
+  submodule pointer updates for buildroot, hdl, linux, u-boot-xlnx
+
+buildroot submodule:
+  configs/zynq_nano_sdr_pluto_defconfig
+  board/nano_sdr_pluto/
+
+linux submodule:
+  arch/arm/configs/zynq_nano_sdr_pluto_defconfig
+  arch/arm/boot/dts/zynq-nano-sdr-pluto.dts
+  arch/arm/boot/dts/Makefile
+
+u-boot-xlnx submodule:
+  configs/zynq_nano_sdr_pluto_defconfig
+  arch/arm/dts/zynq-nano-sdr-pluto.dts
+  arch/arm/dts/Makefile
+  include/configs/zynq_nano_sdr_pluto.h
+  include/configs/zynq-common.h
+  board/xilinx/zynq/zynq-nano-sdr-pluto/ps7_init_gpl.c
+  board/xilinx/zynq/zynq-nano-sdr-pluto/ps7_init_gpl.h
+
+hdl submodule:
+  projects/nano_sdr_pluto/
+  projects/nano_sdr_pluto/system_top_test.xsa
+  projects/nano_sdr_pluto/nano_sdr_pluto.sdk/system_top.xsa
+```
+
+Submodule commits created for this result:
+
+```text
+buildroot:  e282349959 board: add Nano SDR Pluto target
+linux:      f3fb3ff41b08 arm: dts: add Nano SDR Pluto target
+u-boot:     fe3d290ee6a zynq: add Nano SDR Pluto SPL target
+hdl:        6c1c2c4ad projects: add Nano SDR Pluto hardware design
+hdl:        c98295965 projects: add Nano SDR Pluto XSA exports
+```
+
+The HDL commits include the Nano SDR Pluto project source files and XSA exports. Large Vivado-generated run/cache directories remain ignored unless explicitly needed for archival.
+
+Local build/recovery artifacts are intentionally not part of the commits:
+
+```text
+.DS_Store
+pluto.frm
+build/
+buildroot/output.bindmount-broken.*
+buildroot/dl.bindmount-broken.*
+```
