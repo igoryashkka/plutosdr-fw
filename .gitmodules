@@ -7,9 +7,9 @@
 	url = https://github.com/analogdevicesinc/buildroot.git
 [submodule "linux"]
 	path = linux
-	url = https://github.com/analogdevicesinc/linux
+	url = https://github.com/igoryashkka/linux.git
 	branch = 2018_R1
 [submodule "hdl"]
 	path = hdl
-	url = https://github.com/analogdevicesinc/hdl
+	url = https://github.com/igoryashkka/hdl.git
 	branch = hdl_2018_r1
