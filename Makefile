@@ -29,6 +29,7 @@ endif
 
 TARGET ?= pluto
 SUPPORTED_TARGETS:=pluto sidekiqz2 nano_sdr_pluto
+LINUX_SRC_DIR ?= linux
 
 # Include target specific constants
 include scripts/$(TARGET).mk
@@ -39,8 +40,12 @@ ifeq ($(TARGET),nano_sdr_pluto)
 UBOOT_BUILD_DIR ?= /tmp/plutosdr-fw-uboot-$(TARGET)
 UBOOT_MAKE_O := O=$(UBOOT_BUILD_DIR)
 UBOOT_ARTIFACT_DIR := $(UBOOT_BUILD_DIR)
+LINUX_BUILD_DIR ?= /tmp/plutosdr-fw-linux-$(TARGET)
+LINUX_MAKE_O := O=$(LINUX_BUILD_DIR)
+LINUX_ARTIFACT_DIR := $(LINUX_BUILD_DIR)
 else
 UBOOT_ARTIFACT_DIR := u-boot-xlnx
+LINUX_ARTIFACT_DIR := linux
 endif
 
 ifeq (, $(shell which dfu-suffix))
@@ -106,23 +111,24 @@ build/uboot-env.bin: build/uboot-env.txt
 
 ### Linux ###
 
-linux/arch/arm/boot/zImage: TOOLCHAIN
-	$(TOOLS_PATH) make -C linux ARCH=arm CROSS_COMPILE=$(CROSS_COMPILE) zynq_$(TARGET)_defconfig
-	$(TOOLS_PATH) make -C linux -j $(NCORES) ARCH=arm CROSS_COMPILE=$(CROSS_COMPILE) zImage UIMAGE_LOADADDR=0x8000
+$(LINUX_ARTIFACT_DIR)/arch/arm/boot/zImage: TOOLCHAIN
+	$(TOOLS_PATH) make -C $(LINUX_SRC_DIR) $(LINUX_MAKE_O) ARCH=arm CROSS_COMPILE=$(CROSS_COMPILE) zynq_$(TARGET)_defconfig
+	$(TOOLS_PATH) make -C $(LINUX_SRC_DIR) $(LINUX_MAKE_O) -j $(NCORES) ARCH=arm CROSS_COMPILE=$(CROSS_COMPILE) zImage UIMAGE_LOADADDR=0x8000
 
 
-.PHONY: linux/arch/arm/boot/zImage
+.PHONY: $(LINUX_ARTIFACT_DIR)/arch/arm/boot/zImage
 
 
-build/zImage: linux/arch/arm/boot/zImage | build
+build/zImage: $(LINUX_ARTIFACT_DIR)/arch/arm/boot/zImage | build
 	cp $< $@
 
 ### Device Tree ###
 
-linux/arch/arm/boot/dts/%.dtb: TOOLCHAIN linux/arch/arm/boot/dts/%.dts  linux/arch/arm/boot/dts/zynq-pluto-sdr.dtsi
-	$(TOOLS_PATH) DTC_FLAGS=-@ make -C linux -j $(NCORES) ARCH=arm CROSS_COMPILE=$(CROSS_COMPILE) $(notdir $@)
+$(LINUX_ARTIFACT_DIR)/arch/arm/boot/dts/%.dtb: TOOLCHAIN $(LINUX_SRC_DIR)/arch/arm/boot/dts/%.dts $(LINUX_SRC_DIR)/arch/arm/boot/dts/zynq-pluto-sdr.dtsi
+	$(TOOLS_PATH) make -C $(LINUX_SRC_DIR) $(LINUX_MAKE_O) ARCH=arm CROSS_COMPILE=$(CROSS_COMPILE) zynq_$(TARGET)_defconfig
+	$(TOOLS_PATH) DTC_FLAGS=-@ make -C $(LINUX_SRC_DIR) $(LINUX_MAKE_O) -j $(NCORES) ARCH=arm CROSS_COMPILE=$(CROSS_COMPILE) $(notdir $@)
 
-build/%.dtb: linux/arch/arm/boot/dts/%.dtb | build
+build/%.dtb: $(LINUX_ARTIFACT_DIR)/arch/arm/boot/dts/%.dtb | build
 	dtc -q -@ -I dtb -O dts $< | sed 's/axi {/amba {/g' | dtc -q -@ -I dts -O dtb -o $@
 
 ### Buildroot ###

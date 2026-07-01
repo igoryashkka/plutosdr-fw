@@ -72,6 +72,11 @@ struct radio_config {
     long long tx_fs_hz;
 };
 
+struct hold_config {
+    int hold_ms;
+    int snapshot_interval_ms;
+};
+
 static const uint8_t rfm69_sync[RFM69_SYNC_LEN] = { 0x2d, 0xd4 };
 
 static struct mapped_block debug_blocks[] = {
@@ -167,6 +172,35 @@ static void dump_dma_runtime(volatile uint8_t *dmac)
            mmio_read32(dmac, DMAC_REG_TRANSFER_DONE),
            mmio_read32(dmac, DMAC_REG_CURRENT_SRC_ADDR),
            mmio_read32(dmac, DMAC_REG_CURRENT_DEST_ADDR));
+}
+
+static void hold_tx_window(const struct mapped_block *dmac,
+                           const struct hold_config *hold)
+{
+    if (hold->hold_ms <= 0)
+        return;
+
+    printf("Holding process alive for %d ms so TX stays active for external register polling\n",
+           hold->hold_ms);
+
+    if (hold->snapshot_interval_ms > 0) {
+        int snapshots = hold->hold_ms / hold->snapshot_interval_ms;
+
+        for (int index = 0; index < snapshots; index++) {
+            usleep((useconds_t)hold->snapshot_interval_ms * 1000U);
+            printf("Hold snapshot %d/%d:\n", index + 1, snapshots);
+            dump_dma_runtime(dmac->ptr);
+            dump_block32(&debug_blocks[3]);
+            dump_block32(&debug_blocks[1]);
+            dump_block32(&debug_blocks[5]);
+        }
+
+        int remainder_ms = hold->hold_ms - snapshots * hold->snapshot_interval_ms;
+        if (remainder_ms > 0)
+            usleep((useconds_t)remainder_ms * 1000U);
+    } else {
+        usleep((useconds_t)hold->hold_ms * 1000U);
+    }
 }
 
 static uint8_t *read_file(const char *path, size_t *size_out)
@@ -419,6 +453,7 @@ static void submit_dma_transfer(volatile uint8_t *dmac,
     }
 
     uint32_t transfer_id = mmio_read32(dmac, DMAC_REG_TRANSFER_ID) & 0x1fU;
+    uint32_t done_before = mmio_read32(dmac, DMAC_REG_TRANSFER_DONE);
 
     mmio_write32(dmac, DMAC_REG_IRQ_PENDING, DMAC_IRQ_SOT | DMAC_IRQ_EOT);
     mmio_write32(dmac, DMAC_REG_CTRL, DMAC_CTRL_ENABLE);
@@ -430,21 +465,28 @@ static void submit_dma_transfer(volatile uint8_t *dmac,
     mmio_write32(dmac, DMAC_REG_FLAGS, DMAC_FLAG_LAST);
     mmio_write32(dmac, DMAC_REG_START_TRANSFER, 1U);
 
-    printf("DMA submit: transfer_id=%u src=0x%08" PRIx64 " len=%zu\n",
+    printf("DMA submit: transfer_id=%u src=0x%08" PRIx64
+           " len=%zu done_before=0x%08" PRIx32 "\n",
            transfer_id,
            phys_addr,
-           len);
+           len,
+           done_before);
 
     for (int tries = 0; tries < 2000; tries++) {
+        uint32_t irq_pending = mmio_read32(dmac, DMAC_REG_IRQ_PENDING);
         uint32_t done = mmio_read32(dmac, DMAC_REG_TRANSFER_DONE);
-        if (done & (1U << transfer_id)) {
-            printf("DMA completed: transfer_done=0x%08" PRIx32 "\n", done);
+
+        if (irq_pending & DMAC_IRQ_EOT) {
+            printf("DMA completed: irq_pending=0x%08" PRIx32
+                   " transfer_done=0x%08" PRIx32 "\n",
+                   irq_pending,
+                   done);
             return;
         }
         usleep(1000);
     }
 
-    fprintf(stderr, "DMA transfer timeout\n");
+    fprintf(stderr, "DMA transfer timeout waiting for fresh EOT\n");
     dump_dma_runtime(dmac);
     exit(1);
 }
@@ -453,11 +495,14 @@ static void print_usage(const char *prog)
 {
     fprintf(stderr,
             "usage: %s [-f payload.bin | -m message] [--rfm69] [-r repeat_count]\n"
+            "          [--hold-ms ms] [--snapshot-interval-ms ms]\n"
             "          [--tx-lo-hz hz] [--tx-bw-hz hz] [--tx-fs-hz hz] [--tx-gain-db value]\n"
             "  -f payload.bin     read raw bytes from file\n"
             "  -m message         use ASCII message as raw payload\n"
             "  --rfm69            wrap the payload as AA x4 | 2D D4 | len | payload\n"
             "  -r count           repeat the same wire payload count times (default 1)\n"
+            "  --hold-ms ms       keep the process alive after DMA submit for manual register polling\n"
+            "  --snapshot-interval-ms ms  during hold, print counts/current/tx snapshots every ms\n"
             "  --tx-lo-hz hz      set ad9361 TX LO frequency\n"
             "  --tx-bw-hz hz      set ad9361 TX RF bandwidth\n"
             "  --tx-fs-hz hz      set ad9361 TX sampling frequency\n"
@@ -472,6 +517,7 @@ int main(int argc, char **argv)
     int repeat_count = 1;
     bool wrap_rfm69 = false;
     struct radio_config radio = { 0 };
+    struct hold_config hold = { 0 };
 
     for (int argi = 1; argi < argc; argi++) {
         if (!strcmp(argv[argi], "-f") && argi + 1 < argc) {
@@ -482,6 +528,10 @@ int main(int argc, char **argv)
             repeat_count = atoi(argv[++argi]);
         } else if (!strcmp(argv[argi], "--rfm69")) {
             wrap_rfm69 = true;
+        } else if (!strcmp(argv[argi], "--hold-ms") && argi + 1 < argc) {
+            hold.hold_ms = atoi(argv[++argi]);
+        } else if (!strcmp(argv[argi], "--snapshot-interval-ms") && argi + 1 < argc) {
+            hold.snapshot_interval_ms = atoi(argv[++argi]);
         } else if (!strcmp(argv[argi], "--tx-lo-hz") && argi + 1 < argc) {
             if (parse_long_long(argv[++argi], &radio.tx_lo_hz) < 0) {
                 fprintf(stderr, "bad --tx-lo-hz value\n");
@@ -512,6 +562,16 @@ int main(int argc, char **argv)
 
     if (repeat_count < 1) {
         fprintf(stderr, "repeat count must be >= 1\n");
+        return 1;
+    }
+
+    if (hold.hold_ms < 0 || hold.snapshot_interval_ms < 0) {
+        fprintf(stderr, "hold values must be >= 0\n");
+        return 1;
+    }
+
+    if (hold.snapshot_interval_ms > 0 && hold.hold_ms == 0) {
+        fprintf(stderr, "--snapshot-interval-ms requires --hold-ms > 0\n");
         return 1;
     }
 
@@ -589,6 +649,7 @@ int main(int argc, char **argv)
         return 3;
 
     submit_dma_transfer(dmac.ptr, &caps, phys_addr, dma_len);
+    hold_tx_window(&dmac, &hold);
     usleep(100000);
 
     puts("After TX:");

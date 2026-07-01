@@ -4,4 +4,4 @@ COMPLETE_NAME:=Nano SDR Pluto
 ZIP_ARCHIVE_PREFIX:=plutosdr
 DEVICE_VID:=0x0456
 DEVICE_PID:=0xb673
-XSA_FILE ?= hdl/projects/nano_sdr_pluto/system_top_test.xsa
+XSA_FILE ?= hdl/projects/nano_sdr_pluto/nano_sdr_pluto.sdk/system_top.xsa
